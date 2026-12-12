@@ -80,7 +80,7 @@ AUTHORIZED_IDS = {
     if x.strip()
 }
 OWNER_TELEGRAM_ID = int(os.environ.get("OWNER_TELEGRAM_ID", "466165038"))
-DEFAULT_GUEST_NAME = os.environ.get("GUEST_NAME", "zoomy.ircham.dev")
+DEFAULT_GUEST_NAME = os.environ.get("GUEST_NAME", "Jasur Karimov")
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL") or "small"
 WHISPER_LANGUAGE = os.environ.get("WHISPER_LANGUAGE", "id") or None
 

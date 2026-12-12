@@ -37,7 +37,7 @@ class NativeAuthRequired(MeetingJoinError):
 _NATIVE_STOPPED = object()
 
 RECORDINGS_DIR = Path(os.environ.get("RECORDINGS_DIR", "/recordings"))
-GUEST_NAME = os.environ.get("GUEST_NAME", "zoomy.ircham.dev")
+GUEST_NAME = os.environ.get("GUEST_NAME", "Jasur Karimov")
 DEBUG = os.environ.get("DEBUG", "false").lower() == "true"
 
 # ── Signed-in join ────────────────────────────────────────────────────────────

@@ -296,7 +296,7 @@ cp .env.example .env
 TELEGRAM_TOKEN=your_bot_token
 AUTHORIZED_USER_IDS=111111111,222222222   # comma-separated Telegram user IDs; leave empty to allow all
 OWNER_TELEGRAM_ID=466165038               # gets a one-time alert when an unauthorized user messages the bot
-GUEST_NAME=zoomy.ircham.dev               # default bot display name in meetings
+GUEST_NAME="Jasur Karimov"                # default bot display name in meetings
 RECORDINGS_DIR=/recordings
 ZOOM_STATE_PATH=/secrets/zoom_state.json  # saved Zoom login; see "Signed-in join". Missing file = anonymous guest join
 DEBUG=false                               # set true to save debug screenshots
