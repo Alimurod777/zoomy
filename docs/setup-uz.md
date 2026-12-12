@@ -225,6 +225,18 @@ Atlas URI tanlanganda lokal MongoDB qayta ishga tushirilmaydi. 2026-11-11:
 keraksiz lokal MongoDB va `Killed`dan qolgan loyiha `:99` Xvfb jarayoni
 to‘xtatildi. Yangi ekran ajratishda mavjud X serverning lock fayli o‘chirilmaydi.
 
+2026-12-12: yozuv barqarorligi. FFmpeg yozuv paytida o‘zi to‘xtab qolsa, sessiya
+endi xato bilan tugamaydi: yozuv keyingi `.partN.mp4` qismida davom etadi (5
+daqiqa ichida ko‘pi bilan 3 marta) va yakunda qismlar bitta faylga
+birlashtiriladi. Qayta ishga tushirish yordam bermasa, shu paytgacha yozilgan
+qism saqlanadi va yuboriladi. Kadr yozilmagan (faqat sarlavhadan iborat) qism
+birlashtirishdan chiqarib tashlanadi. `.ffmpeg.log` har bir qism uchun davom
+ettirib yoziladi, ustidan qayta yozilmaydi. Jarayoni o‘lgan X serverdan qolgan
+`/tmp/.X<n>-lock` endi ekran slotini band qilmaydi; ishlayotgan serverning lock
+fayli avvalgidek o‘chirilmaydi. Docker konteyneri ishga tushganda eski X lock
+va soketlari tozalanadi. Host uchrashuvni tugatganda yozuv brauzer yopilishidan
+oldin to‘xtatiladi, shuning uchun video bo‘sh ekran bilan tugamaydi.
+
 ## `venv` va root huquqisiz dasturlar
 
 Yangi serverda boshidan (SSH orqali; `ACCOUNT` — alwaysdata akkaunt nomi):
