@@ -74,6 +74,16 @@ SILENT_SNOOZE_SECS = int(os.environ.get("SILENT_SNOOZE_SECS", "300"))
 # join immediately without prompting; set to a negative value to ignore invites.
 BREAKOUT_AUTOJOIN_SECS = int(os.environ.get("BREAKOUT_AUTOJOIN_SECS", "100"))
 
+# ── Encoder recovery ──────────────────────────────────────────────────────────
+# How many times FFmpeg may be restarted when it exits by itself, counted over
+# the window below. An encoder that keeps dying this fast is not recoverable.
+_ENCODER_RESTART_LIMIT = 3
+_ENCODER_RESTART_WINDOW_SECS = 300
+# A part the encoder never got a frame into is a bare MP4 header of about a
+# kilobyte. Only parts up to this size can be dropped as empty when a recording
+# is finalized; anything larger always goes into the delivered file.
+_EMPTY_PART_MAX_BYTES = 256 * 1024
+
 Callback = Callable[..., Awaitable[None]]
 
 
@@ -162,9 +172,11 @@ class DisplayPool:
             for n in range(self._base, self._base + max(20, self._max)):
                 if n not in self._procs:
                     lock_file = f"/tmp/.X{n}-lock"
-                    if os.path.exists(lock_file):
+                    if os.path.exists(lock_file) and not _x_lock_is_stale(lock_file):
                         # Another bot or an orphan may still own this X server.
                         # Never remove a live server's lock and reuse its screen.
+                        # A lock whose owner is gone is left for Xvfb itself to
+                        # replace, which it does safely on startup.
                         continue
                     proc = subprocess.Popen(
                         [
@@ -219,6 +231,30 @@ class DisplayPool:
 MAX_CONCURRENT_SESSIONS = int(os.environ.get("MAX_CONCURRENT_SESSIONS") or "1")
 
 _display_pool = DisplayPool(max_slots=MAX_CONCURRENT_SESSIONS)
+
+
+def _x_lock_is_stale(lock_file: str) -> bool:
+    """True only when the X lock names a process that no longer exists.
+
+    A hard-killed bot (OOM, SIGKILL, power loss) leaves /tmp/.X<n>-lock behind.
+    Skipping every existing lock made each such crash cost one display slot
+    for good, until recordings failed with "No available display slots".
+    Anything unreadable or ambiguous counts as live: a running server's screen
+    must never be reused.
+    """
+    try:
+        pid = int(Path(lock_file).read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False        # exists, owned by another user
+    return False
 
 
 def log_zoom_url(url):
@@ -549,6 +585,10 @@ class ZoomRecorder:
         self._auto_ended = False
         self._ffmpeg: Optional[subprocess.Popen] = None
         self._ffmpeg_log = None
+        # Unexpected encoder exits survived in quick succession (see
+        # _restart_encoder); reset once the encoder has stayed up for a while.
+        self._encoder_restarts: int = 0
+        self._encoder_restarted_at: float = 0.0
         self._stop_event = asyncio.Event()
         self._dialog_pending: bool = False
         self._session_errored: bool = False
@@ -584,6 +624,14 @@ class ZoomRecorder:
         if self.output_path and self.output_path.exists():
             return self.output_path.stat().st_size
         return 0
+
+    def _has_saved_footage(self) -> bool:
+        """True when at least one part on disk holds real video."""
+        try:
+            return any(p.exists() and p.stat().st_size > 0 and self._segment_is_playable(p)
+                       for p in self._segments)
+        except OSError:
+            return False
 
     def file_size_str(self) -> str:
         try:
@@ -729,12 +777,15 @@ class ZoomRecorder:
                     page = recovered
 
                 self._auto_ended = outcome == "ended"
+                # Stop encoding before anything else changes on screen. When the
+                # host ends the meeting the encoder used to keep running while
+                # Chrome was torn down, so every such recording finished on a
+                # few seconds of an empty desktop.
+                await asyncio.to_thread(self._stop_ffmpeg)
                 if not self._auto_ended:
-                    # Stop encoding first so the video ends at /stop rather than
-                    # on the leave dialog, then leave properly: killing Chrome
-                    # outright leaves the bot's name in the participant list
-                    # until Zoom times the dead connection out (minutes).
-                    await asyncio.to_thread(self._stop_ffmpeg)
+                    # Leave properly: killing Chrome outright leaves the bot's
+                    # name in the participant list until Zoom times the dead
+                    # connection out (minutes).
                     try:
                         await page.evaluate("window.__zoomyRecordingView?.stop()")
                     except Exception:
@@ -1141,10 +1192,93 @@ class ZoomRecorder:
         self._snooze_until = 0.0
         logger.info("Recording resumed — new segment %s", seg.name)
 
+    @staticmethod
+    def _segment_is_playable(path: Path) -> bool:
+        """Whether a part holds at least one video frame.
+
+        Errs on the side of keeping the part: if ffprobe itself cannot run, the
+        part is treated as playable so nothing recorded is ever discarded on a
+        tooling problem.
+        """
+        try:
+            result = subprocess.run(
+                ['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-read_intervals', '%+#1',
+                 '-show_entries', 'packet=size', '-of', 'csv=p=0', str(path)],
+                capture_output=True, timeout=60)
+        except Exception:
+            return True
+        if result.returncode < 0:
+            return True         # ffprobe itself was killed (e.g. out of memory)
+        if result.returncode != 0:
+            return False
+        return bool(result.stdout.strip())
+
+    def _restart_encoder(self) -> bool:
+        """Continue in a new part after FFmpeg exited on its own.
+
+        A single encoder hiccup (PulseAudio restart, X error, OOM kill) used to
+        end the session and report the whole recording as failed, even hours
+        in. The footage already on disk is a finished fragmented MP4, so the
+        recording simply carries on in the next part and the parts are joined
+        when it ends. Returns False once restarts stop helping.
+        """
+        code = self._ffmpeg.returncode if self._ffmpeg else None
+        self._ffmpeg = None
+        if self._ffmpeg_log:
+            try:
+                self._ffmpeg_log.close()
+            except Exception:
+                pass
+            self._ffmpeg_log = None
+        now = time.monotonic()
+
+        def gave_up() -> bool:
+            # The clock stops with the encoder, so the reported duration
+            # describes the footage that was actually saved.
+            if self._record_start_time is not None:
+                self._capture_stopped_at = now
+            return False
+
+        if not self.output_path:
+            return gave_up()
+        if now - self._encoder_restarted_at >= _ENCODER_RESTART_WINDOW_SECS:
+            self._encoder_restarts = 0
+        if self._encoder_restarts >= _ENCODER_RESTART_LIMIT:
+            logger.error("FFmpeg exited again (code %s); %d restarts did not help",
+                         code, self._encoder_restarts)
+            return gave_up()
+        self._encoder_restarts += 1
+        self._encoder_restarted_at = now
+        seg = self._next_segment_path()
+        try:
+            self._ffmpeg = self._start_ffmpeg(str(seg), self._chrome_height)
+        except Exception:
+            logger.exception("Could not restart FFmpeg")
+            return gave_up()
+        self._segments.append(seg)
+        logger.warning("FFmpeg exited unexpectedly (code %s) — continuing in %s (restart %d/%d)",
+                       code, seg.name, self._encoder_restarts, _ENCODER_RESTART_LIMIT)
+        return True
+
     def _finalize_segments(self) -> None:
         """Finalize fragmented captures as indexed MP4 for seeking/streaming."""
-        parts = [p for p in self._segments if p.exists() and p.stat().st_size > 0]
-        if not parts or not self.output_path:
+        if not self.output_path:
+            return
+        existing = [p for p in self._segments if p.exists()]
+        parts = [p for p in existing if p.stat().st_size > 0]
+        if len(parts) > 1:
+            # An encoder that died right after starting leaves a header-only
+            # part. One such part makes the whole concat fail, which would
+            # strand every later part outside the delivered file. Only parts
+            # small enough to be nothing but a header are ever dropped.
+            empty = [p for p in parts if p.stat().st_size <= _EMPTY_PART_MAX_BYTES
+                     and not self._segment_is_playable(p)]
+            if len(empty) < len(parts):
+                parts = [p for p in parts if p not in empty]
+        for leftover in existing:
+            if leftover not in parts and leftover != self.output_path:
+                leftover.unlink(missing_ok=True)
+        if not parts:
             return
         if len(parts) == 1:
             tmp_out = self.output_path.with_suffix('.finalizing.mp4')
@@ -1158,6 +1292,8 @@ class ZoomRecorder:
                     logger.error('MP4 finalization failed; original recording retained')
                     return
                 os.replace(tmp_out, self.output_path)
+                if parts[0] != self.output_path:
+                    parts[0].unlink(missing_ok=True)
                 self._segments = [self.output_path]
             except Exception:
                 logger.exception('MP4 finalization failed; original recording retained')
@@ -1187,9 +1323,10 @@ class ZoomRecorder:
                     result.returncode, result.stderr.decode(errors="replace")[-300:],
                 )
                 return
-            os.replace(tmp_out, self.output_path)   # output_path == parts[0]
-            for p in parts[1:]:
-                p.unlink(missing_ok=True)
+            os.replace(tmp_out, self.output_path)
+            for p in parts:
+                if p != self.output_path:
+                    p.unlink(missing_ok=True)
             self._segments = [self.output_path]
             logger.info("Segments merged into %s", self.output_path.name)
         except Exception:
@@ -1797,8 +1934,20 @@ class ZoomRecorder:
                     except Exception:
                         logger.warning("Could not hide the native video panel; recording continues")
                     if self._ffmpeg and not self._paused and self._ffmpeg.poll() is not None:
-                        self._session_errored = True
-                        raise RuntimeError("FFmpeg Desktop yozuvi vaqtida to‘xtadi.")
+                        if self._restart_encoder():
+                            if self.on_waiting:
+                                try:
+                                    await self.on_waiting("Yozuv kodlovchisi (FFmpeg) to‘xtab qoldi. Yozuv yangi qismda davom etyapti; oldingi qism saqlandi.")
+                                except Exception:
+                                    logger.warning("Could not send encoder restart notice")
+                        else:
+                            saved = await asyncio.to_thread(self._has_saved_footage)
+                            self._session_errored = not saved
+                            if not saved:
+                                raise RuntimeError("FFmpeg Desktop yozuvi vaqtida to‘xtadi.")
+                            if self.on_error:
+                                await self.on_error("FFmpeg Desktop yozuvi vaqtida to‘xtadi. Shu paytgacha yozilgan qism saqlandi.")
+                            break
                 else:
                     if self.output_path and not self._paused:
                         await asyncio.to_thread(self.request_pause)
@@ -2253,15 +2402,28 @@ class ZoomRecorder:
             try:
                 # FFmpeg health check — if process exited, encoding stopped
                 if not self._paused and self._ffmpeg and self._ffmpeg.poll() is not None:
-                    logger.error("FFmpeg exited unexpectedly (code %d)", self._ffmpeg.returncode)
-                    self._session_errored = True
-                    self._stop_event.set()
-                    try:
-                        if self.on_error:
-                            await self.on_error(f"FFmpeg stopped unexpectedly (code {self._ffmpeg.returncode})")
-                    except Exception:
-                        logger.exception("on_error callback failed after FFmpeg exit")
-                    return "encoder_failed"
+                    code = self._ffmpeg.returncode
+                    if self._restart_encoder():
+                        if self.on_waiting:
+                            try:
+                                await self.on_waiting("Yozuv kodlovchisi (FFmpeg) to‘xtab qoldi. Yozuv yangi qismda davom etyapti; oldingi qism saqlandi.")
+                            except Exception:
+                                logger.warning("Could not send encoder restart notice")
+                    else:
+                        logger.error("FFmpeg exited unexpectedly (code %s)", code)
+                        # Whatever reached the disk is still a valid recording:
+                        # deliver it instead of reporting the session as empty.
+                        saved = await asyncio.to_thread(self._has_saved_footage)
+                        self._session_errored = not saved
+                        self._stop_event.set()
+                        try:
+                            if self.on_error:
+                                await self.on_error(
+                                    f"FFmpeg stopped unexpectedly (code {code})"
+                                    + (". Shu paytgacha yozilgan qism saqlandi." if saved else ""))
+                        except Exception:
+                            logger.exception("on_error callback failed after FFmpeg exit")
+                        return "encoder_failed"
 
                 state = await self._state(page)
                 state_failures = 0
@@ -2327,7 +2489,12 @@ class ZoomRecorder:
         cmd = [
             "ffmpeg", "-y",
             "-loglevel", "warning", "-nostats",
+            # Each input is read on its own thread into a queue. The default of
+            # 8 packets overflows whenever the encoder is briefly busy ("Thread
+            # message queue blocking"), and what overflows is dropped audio.
+            "-thread_queue_size", "1024",
             "-f", "x11grab", "-draw_mouse", "0", "-r", str(fps), "-s", "1920x1200", "-i", self.display,
+            "-thread_queue_size", "1024",
             "-f", "pulse", "-i", self.sink,
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
             "-threads", str(max(1,min(8,int(os.getenv("FFMPEG_THREADS") or "2")))),
@@ -2338,6 +2505,10 @@ class ZoomRecorder:
         if vf:
             cmd += ["-vf", vf]
         cmd += [
+            # Fill gaps in the captured audio with silence so a PulseAudio
+            # hiccup cannot shift the sound against the picture for the rest of
+            # the recording.
+            "-af", "aresample=async=1",
             "-c:a", "aac", "-b:a", "128k",
             # Fragmented MP4: the index is written as the recording goes instead
             # of once at the end. A killed ffmpeg (container stop, crash, OOM)
@@ -2347,7 +2518,11 @@ class ZoomRecorder:
             output,
         ]
         log_path = Path(output).parent / ".ffmpeg.log"
-        self._ffmpeg_log = open(log_path, "w", encoding="utf-8")
+        # Append: every pause/resume or encoder restart starts a new FFmpeg, and
+        # truncating here erased the log of the part that had just failed.
+        self._ffmpeg_log = open(log_path, "a", encoding="utf-8")
+        self._ffmpeg_log.write(f"=== {datetime.now():%Y-%m-%d %H:%M:%S} {Path(output).name} ===\n")
+        self._ffmpeg_log.flush()
         logger.info("FFmpeg log → %s", log_path)
         try:
             return subprocess.Popen(

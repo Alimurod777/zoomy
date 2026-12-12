@@ -2019,7 +2019,9 @@ async def cb_silence_pause(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not session:
         await query.edit_message_text(query.message.text + "\n\n⚠️ Session not found.")
         return
-    session.recorder.request_pause()
+    # request_pause() waits for FFmpeg to flush (up to 15 s); on the event loop
+    # that froze every other session and command for the duration.
+    await asyncio.to_thread(session.recorder.request_pause)
     name = html.escape(session.recorder.recording_prefix or "recording")
     await query.edit_message_text(
         f"⏸ <b>Session {session_num} — {name}</b>\n"
