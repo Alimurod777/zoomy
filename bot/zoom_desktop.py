@@ -458,6 +458,8 @@ class NativeZoom:
             self._fullscreen_window_id = None
         meeting_window = self.meeting_window_id is not None and self.meeting_window_id in window_ids
         main_candidates = []
+        other_candidates = []
+        titles = []
         audio_dialog = False
         self.audio_window_rect = None
         popup_regions = []
@@ -478,8 +480,12 @@ class NativeZoom:
                             popup_regions.append((x,y,x+w,y+h))
                         if is_audio:
                             self.audio_window_rect=(x,y,x+w,y+h)
+            titles.append(title[:40])
             if title.casefold() == 'zoom workplace':
                 main_candidates.append(wid)
+            elif not is_audio and re.search(r'\b(?:meeting|webinar)\b', title, re.I):
+                # e.g. a topic title such as "Ali's Zoom Meeting"; controls must still confirm it.
+                other_candidates.append(wid)
             if re.fullmatch(r'(?:Zoom )?(Meeting|Webinar)(?:\s.*)?', title, re.I):
                 meeting_window = True
                 if self.meeting_window_id != wid:
@@ -496,24 +502,44 @@ class NativeZoom:
             return 'connecting'
         # The welcome/join window may cover a live meeting. Look behind it
         # before treating its controls as the end of a meeting.
-        candidates = list(dict.fromkeys(([self.meeting_window_id] if meeting_window else []) + main_candidates))
+        tracked = self.meeting_window_id if meeting_window else None
+        candidates = list(dict.fromkeys(([tracked] if tracked else []) + main_candidates + other_candidates))
+        home = is_home_screen(self.lines)
         if (not self.preview_join and native_state(self.lines) in {'connecting','admitted'}
-                and (is_home_screen(self.lines) or (not self.meeting_window_id and len(candidates)>1))):
-            if time.monotonic()-self._last_window_probe >= 5:
+                and (home or (len(candidates)>1 and not (self.admitted and tracked)))):
+            # Home in front of an admitted meeting must be probed before it can read as "ended".
+            if (home and self.admitted) or time.monotonic()-self._last_window_probe >= 5:
                 self._last_window_probe = time.monotonic()
+                previous = (await self.command('xdotool','getactivewindow')).decode().strip()
                 meeting_window = False
+                raised = None
                 for wid in candidates[:6]:
                     await self.activate_window(wid)
+                    await self.hover_footer(wid)
                     await asyncio.sleep(.3)
                     await self.read_screen(extra_regions=popup_regions)
+                    raised = wid
                     # Only actual visible meeting controls prove which window
                     # to capture. A large Home window is never a substitute.
                     if native_state(self.lines) == 'admitted' and await self.window_has_controls(wid):
                         if self.meeting_window_id != wid:
                             self._share_panel_hidden = False
+                            logger.info('Native meeting window found behind another Zoom window')
                         self.meeting_window_id = wid
                         meeting_window = True
                         break
+                    # The tracked window survives and is not Home: the meeting is
+                    # merely covered, with its controls hidden from this probe.
+                    if self.admitted and wid == tracked and not is_home_screen(self.lines):
+                        meeting_window = True
+                        break
+                else:
+                    # Do not leave Home over a passcode, preview or waiting window.
+                    if previous in window_ids and previous != raised:
+                        await self.activate_window(previous)
+                if self.admitted or not meeting_window:
+                    # Before admission prepare() still needs the footer it just revealed.
+                    await self.park_pointer()
         signature = next((label.strip().casefold() for label,_,y in self.lines if y < 150
                           and re.search(r"(?:['’]s\s+screen|you are viewing)",label,re.I)), None)
         self.share_seen = self.share_seen or signature is not None or any(
@@ -547,9 +573,19 @@ class NativeZoom:
             else:
                 self.admitted = True
         if state != self._last_state:
-            logger.info('Native Desktop state=%s (windows=%d, OCR lines=%d)', state, len(window_ids), len(state_lines))
+            logger.info('Native Desktop state=%s (windows=%d, OCR lines=%d, titles=%s, meeting=%s)', state,
+                        len(window_ids), len(state_lines), titles, bool(meeting_window))
             self._last_state = state
         return state
+
+    async def hover_footer(self, wid):
+        """Zoom auto-hides its controls; without them a live meeting reads as Home."""
+        geometry=(await self.command('xdotool','getwindowgeometry','--shell',wid)).decode()
+        values=dict(re.findall(r'^(X|Y|WIDTH|HEIGHT)=(-?\d+)$',geometry,re.M))
+        if len(values)==4:
+            x,y,w,h=(int(values[k]) for k in ('X','Y','WIDTH','HEIGHT'))
+            # Same spot ensure_audio_output() uses to reveal the footer.
+            await self.command('xdotool','mousemove',str(x+50),str(y+h-20))
 
     async def window_has_controls(self, wid):
         geometry=(await self.command('xdotool','getwindowgeometry','--shell',wid)).decode()
@@ -782,8 +818,10 @@ class NativeZoom:
         await self.command('xdotool','mousemove',str(x+28),str(y-26),'click','1')
         await asyncio.sleep(.3)
         await self.read_screen()
+        # OCR commonly reads the sink's underscore as a space or drops it.
+        plain=lambda text:re.sub(r'[\W_]+','',text).casefold()
         speaker=next(((px,py) for label,px,py in self.lines
-                      if label.strip()==self.sink and left<=px<left+360 and top<py<y),None)
+                      if plain(label)==plain(self.sink) and left<=px<left+360 and top<py<y),None)
         if speaker is None:
             logger.warning('Speaker selection: %s missing from opened menu',self.sink)
             await self.command('xdotool','mousemove',str(x+28),str(y-26),'click','1')
