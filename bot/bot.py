@@ -1321,9 +1321,10 @@ async def _launch_recording(user_id: int, chat_id: int, bot, p: dict) -> None:
     async def on_started(filename: str) -> None:
         await progress_panel.start()
         folder = Path(filename).parent.name
+        name = "Desktop akkaunti" if recorder._native_require_auth else recorder.guest_name
         await bot.send_message(
             chat_id,
-            f"Recording started — Session {session_num}\nFolder: {folder}\nZoom ismi: {recorder.guest_name}",
+            f"Recording started — Session {session_num}\nFolder: {folder}\nZoom ismi: {name}",
         )
         session = store.find(user_id, session_num)
         if session:

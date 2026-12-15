@@ -530,6 +530,7 @@ class ZoomRecorder:
         # be pointed at via PULSE_SINK so its audio lands where we record.
         self.sink = sink
         self.sink_name = sink[: -len(".monitor")] if sink.endswith(".monitor") else sink
+        self._configured_guest_name = guest_name
         self.guest_name = guest_name
         self.use_profile_name = use_profile_name
         self._join_mode = None
@@ -1830,24 +1831,15 @@ class ZoomRecorder:
         self._media_mode='desktop'
         if self._stop_event.is_set():
             return
-        if self.use_profile_name:
-            try:
-                state = await auth_store.load() if auth_store.configured else _load_zoom_state()
-                if isinstance(state, str):
-                    state = json.loads(Path(state).read_text())
-                if isinstance(state, dict):
-                    self.guest_name = state.get("profile", {}).get("display_name") or self.guest_name
-            except Exception as exc:
-                # Browser auth is only an optional display-name source here.
-                # Guest admission through the native app must not depend on it.
-                logger.warning('Browser profile name unavailable (%s); native join uses configured guest name', type(exc).__name__)
+        # A previous Web attempt may have replaced the configured guest name.
+        self.guest_name = self._configured_guest_name
         native = (NativeZoom(self.display,self.sink_name,self._stop_event,guest=True) if self._native_guest
                   else NativeZoom(self.display,self.sink_name,self._stop_event,account=True) if self._native_require_auth
                   else NativeZoom(self.display, self.sink_name, self._stop_event))
         logger.info('Native passcode sources: invitation=%s, separately_supplied=%s',
                     bool(parse_zoom_url(url)[1]), bool(self.meeting_password))
         try:
-            opening=(native.open(url,self.guest_name,require_auth=True) if self._native_require_auth
+            opening=(native.open(url,require_auth=True) if self._native_require_auth
                      else native.open(url,self.guest_name))
             try:
                 if await self._native_operation(opening,45) is _NATIVE_STOPPED:
