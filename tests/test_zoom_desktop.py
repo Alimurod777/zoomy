@@ -134,13 +134,18 @@ class NativeViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.app.audio_output_ready())
 
     async def test_zoom_speaker_menu_selects_session_sink(self):
+        for label in ('virtual_85', 'Virtual 85'):
+            with self.subTest(label=label):
+                await self._select_session_sink(label)
+
+    async def _select_session_sink(self, label):
         self.app.meeting_window_id='4096'
         self.app.audio_output_ready=AsyncMock(side_effect=[False,True])
         async def command(*args,**kwargs):
             if args[:2]==('xdotool','getwindowgeometry'):
                 return b'X=0\nY=0\nWIDTH=1920\nHEIGHT=1200'
             return b''
-        screens=[[('Audio',50,1184)],[('Select a speaker',80,709),('virtual_85',100,778)]]
+        screens=[[('Audio',50,1184)],[('Select a speaker',80,709),(label,100,778)]]
         async def read(**kwargs):
             self.app.lines=screens.pop(0)
         self.app.command=AsyncMock(side_effect=command)
@@ -163,6 +168,21 @@ class NativeViewTests(unittest.IsolatedAsyncioTestCase):
             await self.app.prepare()
         self.assertEqual(self.app.ensure_audio_output.await_count,2)
         self.app.snapshot.assert_awaited_once()
+        self.assertEqual(self.app.ensure_fullscreen.await_count,2)
+
+    async def test_prepare_rechecks_transient_home_before_aborting(self):
+        self.app.join_computer_audio=AsyncMock(return_value=True)
+        self.app.ensure_fullscreen=AsyncMock()
+        self.app.close_auxiliary_windows=AsyncMock()
+        self.app.clean_shared_view=AsyncMock()
+        self.app.ensure_audio_output=AsyncMock(side_effect=[False,True])
+        self.app.lines=[('Sign in',0,0),('Sign up',0,0),('Join a meeting',0,0)]
+        self.app.snapshot=AsyncMock(side_effect=['ended','admitted'])
+        self.app.stop_event.wait=AsyncMock(side_effect=asyncio.TimeoutError())
+        with patch('zoom_desktop.asyncio.sleep',new=AsyncMock()):
+            await self.app.prepare()
+        self.assertEqual(self.app.ensure_audio_output.await_count,2)
+        self.assertEqual(self.app.snapshot.await_count,2)
         self.assertEqual(self.app.ensure_fullscreen.await_count,2)
 
     async def test_unverified_speaker_blocks_starting_silent_recording(self):
@@ -308,6 +328,26 @@ class NativeViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.app.snapshot(),'connecting')
         self.assertIsNone(self.app.meeting_window_id)
         self.assertFalse(self.app.admitted)
+
+    async def test_single_meeting_with_hidden_toolbar_is_probed(self):
+        self.app.admitted=False
+        self.app.meeting_window_id=None
+        async def command(*args,**kwargs):
+            if args[1]=='search':
+                return b'4097'
+            if args[1]=='getwindowname':
+                return b'Zoom Meeting'
+            if args[1]=='getwindowgeometry':
+                return b'X=336\nY=240\nWIDTH=1236\nHEIGHT=720'
+            return b''
+        async def read(**kwargs):
+            revealed=any(call.args[1:4]==('mousemove','--window','4097')
+                         for call in self.app.command.await_args_list)
+            self.app.lines=[('Participants Share Leave',900,930)] if revealed else []
+        self.app.command=AsyncMock(side_effect=command)
+        self.app.read_screen=AsyncMock(side_effect=read)
+        with patch('zoom_desktop.asyncio.sleep',new=AsyncMock()):
+            self.assertEqual(await self.app.snapshot(),'admitted')
 
     async def test_generic_meeting_title_is_found_behind_home(self):
         self.app.admitted=False
