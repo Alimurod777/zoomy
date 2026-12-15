@@ -58,6 +58,15 @@ class DesktopStateTests(unittest.TestCase):
         self.assertEqual(native_state(lines,False,True),'admitted')
         self.assertEqual(native_state(lines[:3],False,True),'connecting')
 
+    def test_split_participants_label_on_meeting_toolbar(self):
+        lines=[('Sign in',810,640),('Sign up',880,700),('Audio',417,985),
+               ('Video',500,985),('Parti',820,985),('pants',866,986),
+               ('Chat',946,985),('React',1025,985),('Share',1102,985),
+               ('More',1181,985),('Leave',1504,985)]
+        self.assertEqual(native_state(lines),'admitted')
+        self.assertEqual(native_state(lines[:-1]+[('Leave',1504,800)]),'connecting')
+        self.assertEqual(native_state(lines+[('Host has ended this meeting',950,600)]),'ended')
+
     def test_actual_controls_confirm_admission(self):
         self.assertEqual(native_state([('Participants Share Leave', 0, 0)]), 'admitted')
         self.assertEqual(native_state([], True, True), 'admitted')

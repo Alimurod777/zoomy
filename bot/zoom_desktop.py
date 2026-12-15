@@ -69,9 +69,18 @@ def is_home_screen(lines):
 def native_state(lines, meeting_window=False, previously_admitted=False):
     text = ' '.join(line[0] for line in lines)
     controls = 'participants' in text.lower() and ('leave' in text.lower() or 'share' in text.lower())
+    # OCR can split Participants into “Parti” and “pants”. Require a toolbar row.
+    if not controls:
+        for label, right, baseline in lines:
+            if label.strip().casefold() != 'leave':
+                continue
+            row = {name.strip().casefold() for name,x,y in lines
+                   if x < right and abs(y-baseline) <= 12}
+            if {'audio','video','share'} <= row and row & {'chat','react','more'}:
+                controls = True
+                break
     if is_home_screen(lines) and not controls:
         return 'ended' if previously_admitted else 'connecting'
-    text = ' '.join(line[0] for line in lines)
     state = classify_meeting(text)
     if state != 'connecting':
         return state
@@ -87,7 +96,6 @@ def native_state(lines, meeting_window=False, previously_admitted=False):
             and ('sign in' in lower or 'new meeting' in lower or 'schedule' in lower)):
         return 'ended'
     # A launch/home window or video preview is never proof of admission.
-    controls = 'participants' in lower and ('leave' in lower or 'share' in lower)
     if controls or (previously_admitted and meeting_window):
         return 'admitted'
     # Home offers both Join and Sign in; that is not an authentication demand.
