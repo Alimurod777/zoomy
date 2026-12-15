@@ -69,9 +69,18 @@ def is_home_screen(lines):
 def native_state(lines, meeting_window=False, previously_admitted=False):
     text = ' '.join(line[0] for line in lines)
     controls = 'participants' in text.lower() and ('leave' in text.lower() or 'share' in text.lower())
+    # OCR can split Participants into “Parti” and “pants”. Require a toolbar row.
+    if not controls:
+        for label, right, baseline in lines:
+            if label.strip().casefold() != 'leave':
+                continue
+            row = {name.strip().casefold() for name,x,y in lines
+                   if x < right and abs(y-baseline) <= 12}
+            if {'audio','video','share'} <= row and row & {'chat','react','more'}:
+                controls = True
+                break
     if is_home_screen(lines) and not controls:
         return 'ended' if previously_admitted else 'connecting'
-    text = ' '.join(line[0] for line in lines)
     state = classify_meeting(text)
     if state != 'connecting':
         return state
@@ -87,7 +96,6 @@ def native_state(lines, meeting_window=False, previously_admitted=False):
             and ('sign in' in lower or 'new meeting' in lower or 'schedule' in lower)):
         return 'ended'
     # A launch/home window or video preview is never proof of admission.
-    controls = 'participants' in lower and ('leave' in lower or 'share' in lower)
     if controls or (previously_admitted and meeting_window):
         return 'admitted'
     # Home offers both Join and Sign in; that is not an authentication demand.
@@ -458,6 +466,7 @@ class NativeZoom:
             self._fullscreen_window_id = None
         meeting_window = self.meeting_window_id is not None and self.meeting_window_id in window_ids
         main_candidates = []
+        other_candidates = []
         audio_dialog = False
         self.audio_window_rect = None
         popup_regions = []
@@ -480,6 +489,9 @@ class NativeZoom:
                             self.audio_window_rect=(x,y,x+w,y+h)
             if title.casefold() == 'zoom workplace':
                 main_candidates.append(wid)
+            elif not is_audio and re.search(r'\b(?:meeting|webinar)\b', title, re.I):
+                # e.g. a topic title such as "Ali's Zoom Meeting"; controls must still confirm it.
+                other_candidates.append(wid)
             if re.fullmatch(r'(?:Zoom )?(Meeting|Webinar)(?:\s.*)?', title, re.I):
                 meeting_window = True
                 if self.meeting_window_id != wid:
@@ -496,24 +508,49 @@ class NativeZoom:
             return 'connecting'
         # The welcome/join window may cover a live meeting. Look behind it
         # before treating its controls as the end of a meeting.
-        candidates = list(dict.fromkeys(([self.meeting_window_id] if meeting_window else []) + main_candidates))
-        if (not self.preview_join and native_state(self.lines) in {'connecting','admitted'}
-                and (is_home_screen(self.lines) or (not self.meeting_window_id and len(candidates)>1))):
-            if time.monotonic()-self._last_window_probe >= 5:
+        tracked = self.meeting_window_id if meeting_window else None
+        candidates = list(dict.fromkeys(([tracked] if tracked else []) + main_candidates + other_candidates))
+        visible_state = native_state(self.lines)
+        home = is_home_screen(self.lines)
+        if (candidates and not self.preview_join and not audio_dialog
+                and (home or (not self.admitted and visible_state == 'connecting')
+                     or (visible_state == 'admitted' and len(candidates)>1 and not (self.admitted and tracked)))):
+            if (home and self.admitted) or time.monotonic()-self._last_window_probe >= 5:
                 self._last_window_probe = time.monotonic()
+                previous = (await self.command('xdotool','getactivewindow')).decode().strip()
                 meeting_window = False
+                raised = None
                 for wid in candidates[:6]:
                     await self.activate_window(wid)
+                    await self.hover_footer(wid)
                     await asyncio.sleep(.3)
                     await self.read_screen(extra_regions=popup_regions)
+                    raised = wid
+                    # Do not cover a waiting card or prompt with the next Home window.
+                    candidate_state = native_state(self.lines)
+                    if candidate_state not in {'connecting','admitted'} or self.preview_join:
+                        break
                     # Only actual visible meeting controls prove which window
                     # to capture. A large Home window is never a substitute.
-                    if native_state(self.lines) == 'admitted' and await self.window_has_controls(wid):
+                    if candidate_state == 'admitted' and await self.window_has_controls(wid):
                         if self.meeting_window_id != wid:
                             self._share_panel_hidden = False
+                            logger.info('Native meeting window found behind another Zoom window')
                         self.meeting_window_id = wid
                         meeting_window = True
                         break
+                    # The tracked window survives and is not Home: the meeting is
+                    # merely covered, with its controls hidden from this probe.
+                    if self.admitted and wid == tracked and not is_home_screen(self.lines):
+                        meeting_window = True
+                        break
+                else:
+                    # Do not leave Home over a passcode, preview or waiting window.
+                    if previous in window_ids and previous != raised:
+                        await self.activate_window(previous)
+                if self.admitted or not meeting_window:
+                    # Before admission prepare() still needs the footer it just revealed.
+                    await self.park_pointer()
         signature = next((label.strip().casefold() for label,_,y in self.lines if y < 150
                           and re.search(r"(?:['’]s\s+screen|you are viewing)",label,re.I)), None)
         self.share_seen = self.share_seen or signature is not None or any(
@@ -547,9 +584,19 @@ class NativeZoom:
             else:
                 self.admitted = True
         if state != self._last_state:
-            logger.info('Native Desktop state=%s (windows=%d, OCR lines=%d)', state, len(window_ids), len(state_lines))
+            logger.info('Native Desktop state=%s (windows=%d, OCR lines=%d, meeting=%s)', state,
+                        len(window_ids), len(state_lines), bool(meeting_window))
             self._last_state = state
         return state
+
+    async def hover_footer(self, wid):
+        """Zoom auto-hides its controls; without them a live meeting reads as Home."""
+        geometry=(await self.command('xdotool','getwindowgeometry','--shell',wid)).decode()
+        values=dict(re.findall(r'^(X|Y|WIDTH|HEIGHT)=(-?\d+)$',geometry,re.M))
+        if len(values)==4:
+            x,y,w,h=(int(values[k]) for k in ('X','Y','WIDTH','HEIGHT'))
+            # Same spot ensure_audio_output() uses to reveal the footer.
+            await self.command('xdotool','mousemove',str(x+50),str(y+h-20))
 
     async def window_has_controls(self, wid):
         geometry=(await self.command('xdotool','getwindowgeometry','--shell',wid)).decode()
@@ -782,8 +829,10 @@ class NativeZoom:
         await self.command('xdotool','mousemove',str(x+28),str(y-26),'click','1')
         await asyncio.sleep(.3)
         await self.read_screen()
+        # OCR commonly reads the sink's underscore as a space or drops it.
+        plain=lambda text:re.sub(r'[\W_]+','',text).casefold()
         speaker=next(((px,py) for label,px,py in self.lines
-                      if label.strip()==self.sink and left<=px<left+360 and top<py<y),None)
+                      if plain(label)==plain(self.sink) and left<=px<left+360 and top<py<y),None)
         if speaker is None:
             logger.warning('Speaker selection: %s missing from opened menu',self.sink)
             await self.command('xdotool','mousemove',str(x+28),str(y-26),'click','1')
@@ -899,6 +948,11 @@ class NativeZoom:
                 # Re-resolve both instead of failing on the first partial frame.
                 await asyncio.sleep(.7)
                 state = await self.snapshot()
+                if state == 'ended' and is_home_screen(self.lines) and not self.stop_event.is_set():
+                    # Qt can briefly expose Home while replacing the meeting window.
+                    await asyncio.sleep(.7)
+                    self._last_home_ocr = float('-inf')
+                    state = await self.snapshot()
                 if state in {'ended','removed'}:
                     raise RuntimeError('Audio tayyorlanayotganda konferensiya tugadi yoki kirish rad etildi.')
                 await self.ensure_fullscreen()

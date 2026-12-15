@@ -58,6 +58,15 @@ class DesktopStateTests(unittest.TestCase):
         self.assertEqual(native_state(lines,False,True),'admitted')
         self.assertEqual(native_state(lines[:3],False,True),'connecting')
 
+    def test_split_participants_label_on_meeting_toolbar(self):
+        lines=[('Sign in',810,640),('Sign up',880,700),('Audio',417,985),
+               ('Video',500,985),('Parti',820,985),('pants',866,986),
+               ('Chat',946,985),('React',1025,985),('Share',1102,985),
+               ('More',1181,985),('Leave',1504,985)]
+        self.assertEqual(native_state(lines),'admitted')
+        self.assertEqual(native_state(lines[:-1]+[('Leave',1504,800)]),'connecting')
+        self.assertEqual(native_state(lines+[('Host has ended this meeting',950,600)]),'ended')
+
     def test_actual_controls_confirm_admission(self):
         self.assertEqual(native_state([('Participants Share Leave', 0, 0)]), 'admitted')
         self.assertEqual(native_state([], True, True), 'admitted')
@@ -134,13 +143,18 @@ class NativeViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.app.audio_output_ready())
 
     async def test_zoom_speaker_menu_selects_session_sink(self):
+        for label in ('virtual_85', 'Virtual 85'):
+            with self.subTest(label=label):
+                await self._select_session_sink(label)
+
+    async def _select_session_sink(self, label):
         self.app.meeting_window_id='4096'
         self.app.audio_output_ready=AsyncMock(side_effect=[False,True])
         async def command(*args,**kwargs):
             if args[:2]==('xdotool','getwindowgeometry'):
                 return b'X=0\nY=0\nWIDTH=1920\nHEIGHT=1200'
             return b''
-        screens=[[('Audio',50,1184)],[('Select a speaker',80,709),('virtual_85',100,778)]]
+        screens=[[('Audio',50,1184)],[('Select a speaker',80,709),(label,100,778)]]
         async def read(**kwargs):
             self.app.lines=screens.pop(0)
         self.app.command=AsyncMock(side_effect=command)
@@ -163,6 +177,21 @@ class NativeViewTests(unittest.IsolatedAsyncioTestCase):
             await self.app.prepare()
         self.assertEqual(self.app.ensure_audio_output.await_count,2)
         self.app.snapshot.assert_awaited_once()
+        self.assertEqual(self.app.ensure_fullscreen.await_count,2)
+
+    async def test_prepare_rechecks_transient_home_before_aborting(self):
+        self.app.join_computer_audio=AsyncMock(return_value=True)
+        self.app.ensure_fullscreen=AsyncMock()
+        self.app.close_auxiliary_windows=AsyncMock()
+        self.app.clean_shared_view=AsyncMock()
+        self.app.ensure_audio_output=AsyncMock(side_effect=[False,True])
+        self.app.lines=[('Sign in',0,0),('Sign up',0,0),('Join a meeting',0,0)]
+        self.app.snapshot=AsyncMock(side_effect=['ended','admitted'])
+        self.app.stop_event.wait=AsyncMock(side_effect=asyncio.TimeoutError())
+        with patch('zoom_desktop.asyncio.sleep',new=AsyncMock()):
+            await self.app.prepare()
+        self.assertEqual(self.app.ensure_audio_output.await_count,2)
+        self.assertEqual(self.app.snapshot.await_count,2)
         self.assertEqual(self.app.ensure_fullscreen.await_count,2)
 
     async def test_unverified_speaker_blocks_starting_silent_recording(self):
@@ -308,6 +337,45 @@ class NativeViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.app.snapshot(),'connecting')
         self.assertIsNone(self.app.meeting_window_id)
         self.assertFalse(self.app.admitted)
+
+    async def test_single_meeting_with_hidden_toolbar_is_probed(self):
+        self.app.admitted=False
+        self.app.meeting_window_id=None
+        async def command(*args,**kwargs):
+            if args[1]=='search':
+                return b'4097'
+            if args[1]=='getwindowname':
+                return b'Zoom Meeting'
+            if args[1]=='getwindowgeometry':
+                return b'X=336\nY=240\nWIDTH=1236\nHEIGHT=720'
+            return b''
+        async def read(**kwargs):
+            revealed=any(call.args[1:4]==('mousemove','386','940')
+                         for call in self.app.command.await_args_list)
+            self.app.lines=[('Participants Share Leave',900,930)] if revealed else []
+        self.app.command=AsyncMock(side_effect=command)
+        self.app.read_screen=AsyncMock(side_effect=read)
+        with patch('zoom_desktop.asyncio.sleep',new=AsyncMock()):
+            self.assertEqual(await self.app.snapshot(),'admitted')
+
+    async def test_probe_preserves_waiting_room_behind_workplace(self):
+        self.app.admitted=False
+        self.app.meeting_window_id=None
+        async def command(*args,**kwargs):
+            if args[1]=='search':
+                return b'4096 4097'
+            if args[1]=='getwindowname':
+                return b'Meeting' if args[-1]=='4097' else b'Zoom Workplace'
+            return b''
+        async def read(**kwargs):
+            self.app.lines=[('Please wait, the host will let you in soon',950,360)] if (
+                self.app.activate_window.await_count==1) else [('Sign in',819,644)]
+        self.app.command=AsyncMock(side_effect=command)
+        self.app.activate_window=AsyncMock()
+        self.app.read_screen=AsyncMock(side_effect=read)
+        with patch('zoom_desktop.asyncio.sleep',new=AsyncMock()):
+            self.assertEqual(await self.app.snapshot(),'waiting_room')
+        self.app.activate_window.assert_awaited_once_with('4097')
 
     async def test_generic_meeting_title_is_found_behind_home(self):
         self.app.admitted=False
@@ -503,6 +571,80 @@ class NativeViewTests(unittest.IsolatedAsyncioTestCase):
         with patch('zoom_desktop.transient_parent',return_value='4096'):
             self.assertEqual(await self.app.snapshot(),'ended')
         self.assertEqual(self.app.terminal_reference[1],(674,380,1246,802))
+
+    def _two_windows(self,active,read,previous=''):
+        """Home 4096 centred over a full-screen meeting 4097; `read` sees the raised window and pointer."""
+        pointer=[4,600]
+        async def command(*args,**kwargs):
+            if args[:2]==('xdotool','search'):
+                return b'4096\n4097'
+            if args[:2]==('xdotool','getwindowname'):
+                return b'Zoom Workplace'
+            if args[:2]==('xdotool','getwindowgeometry'):
+                return b'X=0\nY=0\nWIDTH=1920\nHEIGHT=1200' if args[-1]=='4097' else b'X=336\nY=240\nWIDTH=1236\nHEIGHT=720'
+            if args[:2]==('xdotool','getactivewindow'):
+                return previous.encode()
+            if args[:2]==('xdotool','windowactivate'):
+                active[0]=args[-1]
+            if args[:2]==('xdotool','mousemove'):
+                pointer[:]=[int(args[2]),int(args[3])]
+            return b''
+        async def screen(**kwargs):
+            self.app.lines=list(read(active[0],pointer))
+        self.app.command=AsyncMock(side_effect=command)
+        self.app.read_screen=AsyncMock(side_effect=screen)
+        return pointer
+
+    async def test_meeting_behind_home_is_found_although_its_controls_auto_hide(self):
+        # The host admitted the bot from the waiting room; Home ended up in front.
+        self.app.admitted=False
+        self.app.meeting_window_id=None
+        home=[('Sign in',1400,270),('Home',380,330),('Sign up',1400,900)]
+        footer=[('Participants',850,1175),('Share',1100,1175),('Leave',1800,1175)]
+        active=['4096']
+        def read(window,pointer):
+            if window=='4096':
+                return home
+            return [("J's Zoom Meeting",200,30)]+(footer if pointer[1]>1100 else [])
+        self._two_windows(active,read,previous='4096')
+        with patch('zoom_desktop.asyncio.sleep',new=AsyncMock()):
+            self.assertEqual(await self.app.snapshot(),'admitted')
+        self.assertEqual(self.app.meeting_window_id,'4097')
+        self.assertEqual(active[0],'4097')
+
+    async def test_home_raised_over_a_live_meeting_is_not_the_end_of_the_meeting(self):
+        self.app.meeting_window_id='4097'
+        home=[('Sign in',900,500),('Join a meeting',850,600),('Sign up',1000,600)]
+        active=['4096']
+        # Worst case: the tracked meeting never shows its controls to the probe.
+        pointer=self._two_windows(active,lambda window,pointer:home if window=='4096' else [("J's Zoom Meeting",200,30)])
+        with patch('zoom_desktop.asyncio.sleep',new=AsyncMock()):
+            self.assertEqual(await self.app.snapshot(),'admitted')
+        self.assertEqual(active[0],'4097')
+        self.assertEqual(pointer,[4,600])  # never left hovering inside a recording
+
+    async def test_probe_without_a_meeting_restores_the_window_that_was_in_front(self):
+        self.app.admitted=False
+        self.app.meeting_window_id=None
+        active=['4096']
+        self._two_windows(active,lambda window,pointer:[('Connecting',900,600)],previous='4096')
+        with patch('zoom_desktop.asyncio.sleep',new=AsyncMock()):
+            self.assertEqual(await self.app.snapshot(),'connecting')
+        self.assertEqual(active[0],'4096')
+
+    async def test_speaker_menu_matches_sink_when_ocr_drops_the_underscore(self):
+        self.app.meeting_window_id='4096'
+        self.app.audio_output_ready=AsyncMock(side_effect=[False,True])
+        async def command(*args,**kwargs):
+            return b'X=0\nY=0\nWIDTH=1920\nHEIGHT=1200' if args[:2]==('xdotool','getwindowgeometry') else b''
+        screens=[[('Audio',50,1184)],[('virtual_85_mic',100,740),('virtual 85',100,778)]]
+        async def read(**kwargs):
+            self.app.lines=screens.pop(0)
+        self.app.command=AsyncMock(side_effect=command)
+        self.app.read_screen=AsyncMock(side_effect=read)
+        with patch('zoom_desktop.asyncio.sleep',new=AsyncMock()):
+            self.assertTrue(await self.app.ensure_audio_output())
+        self.app.command.assert_any_await('xdotool','mousemove','100','778','click','1')
 
 
 class AudioButtonGeometryTests(unittest.TestCase):
