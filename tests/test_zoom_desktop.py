@@ -790,15 +790,28 @@ class DesktopFlowTests(unittest.IsolatedAsyncioTestCase):
         native.open.assert_awaited_once_with(URL,rec.guest_name)
         native.control_link.assert_not_called()
 
-    async def test_guest_join_uses_saved_account_name(self):
-        rec=ZoomRecorder(use_profile_name=True)
-        rec._native_guest=True
+    async def test_desktop_guest_restores_configured_name_after_web_attempt(self):
+        for name, automatic in [('Jasur Karimov', True), ('Helper', False)]:
+            rec=ZoomRecorder(guest_name=name,use_profile_name=automatic)
+            rec._native_guest=True
+            if automatic:
+                rec.guest_name='.'
+            native=Mock(open=AsyncMock(),close=AsyncMock(),snapshot=AsyncMock(return_value='ended'))
+            with patch('zoom_desktop.NativeZoom',return_value=native), patch('recorder.auth_store') as saved:
+                await rec._record_native(URL)
+            saved.load.assert_not_called()
+            native.open.assert_awaited_once_with(URL,name)
+            self.assertEqual(rec.guest_name,name)
+
+    async def test_verified_desktop_uses_its_own_identity(self):
+        rec=ZoomRecorder(guest_name='Jasur Karimov')
+        rec._native_require_auth=True
         native=Mock(open=AsyncMock(),close=AsyncMock(),snapshot=AsyncMock(return_value='ended'))
-        saved=SimpleNamespace(configured=True,load=AsyncMock(return_value={
-            'profile':{'display_name':'Real Account Name'}}))
-        with patch('zoom_desktop.NativeZoom',return_value=native), patch('recorder.auth_store',saved):
+        with patch('zoom_desktop.NativeZoom',return_value=native), patch('recorder.auth_store') as saved:
             await rec._record_native(URL)
-        native.open.assert_awaited_once_with(URL,'Real Account Name')
+        saved.load.assert_not_called()
+        native.open.assert_awaited_once_with(URL,require_auth=True)
+        self.assertNotIn('uname',parse_qs(urlparse(native_join_uri(URL,'')).query,keep_blank_values=True))
 
     async def test_host_and_waiting_room_never_prompt_for_login(self):
         rec=ZoomRecorder(user_id=999,use_profile_name=False,on_waiting=AsyncMock())

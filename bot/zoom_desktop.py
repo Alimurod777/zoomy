@@ -35,7 +35,9 @@ def native_join_uri(url, name):
     # Keep invitation/authentication-exception/registration tokens intact.
     params = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
               if k not in {'action', 'confno', 'uname', 'zc'}]
-    params += [('action', 'join'), ('confno', match.group(1)), ('uname', name), ('zc', '0')]
+    params += [('action', 'join'), ('confno', match.group(1)), ('zc', '0')]
+    if name:
+        params.append(('uname', name))
     return f'zoommtg://{host}/join?{urlencode(params)}'
 
 
