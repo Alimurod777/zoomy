@@ -519,9 +519,13 @@ class NativeZoom:
                     await self.command('xdotool','mousemove','--window',wid,'50','50')
                     await asyncio.sleep(.3)
                     await self.read_screen(extra_regions=popup_regions)
+                    # Do not cover a waiting card or prompt with the next Home window.
+                    candidate_state = native_state(self.lines)
+                    if candidate_state not in {'connecting','admitted'} or self.preview_join:
+                        break
                     # Only actual visible meeting controls prove which window
                     # to capture. A large Home window is never a substitute.
-                    if native_state(self.lines) == 'admitted' and await self.window_has_controls(wid):
+                    if candidate_state == 'admitted' and await self.window_has_controls(wid):
                         if self.meeting_window_id != wid:
                             self._share_panel_hidden = False
                         self.meeting_window_id = wid

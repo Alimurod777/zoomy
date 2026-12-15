@@ -358,6 +358,25 @@ class NativeViewTests(unittest.IsolatedAsyncioTestCase):
         with patch('zoom_desktop.asyncio.sleep',new=AsyncMock()):
             self.assertEqual(await self.app.snapshot(),'admitted')
 
+    async def test_probe_preserves_waiting_room_behind_workplace(self):
+        self.app.admitted=False
+        self.app.meeting_window_id=None
+        async def command(*args,**kwargs):
+            if args[1]=='search':
+                return b'4096 4097'
+            if args[1]=='getwindowname':
+                return b'Meeting' if args[-1]=='4097' else b'Zoom Workplace'
+            return b''
+        async def read(**kwargs):
+            self.app.lines=[('Please wait, the host will let you in soon',950,360)] if (
+                self.app.activate_window.await_count==1) else [('Sign in',819,644)]
+        self.app.command=AsyncMock(side_effect=command)
+        self.app.activate_window=AsyncMock()
+        self.app.read_screen=AsyncMock(side_effect=read)
+        with patch('zoom_desktop.asyncio.sleep',new=AsyncMock()):
+            self.assertEqual(await self.app.snapshot(),'waiting_room')
+        self.app.activate_window.assert_awaited_once_with('4097')
+
     async def test_generic_meeting_title_is_found_behind_home(self):
         self.app.admitted=False
         self.app.meeting_window_id=None
