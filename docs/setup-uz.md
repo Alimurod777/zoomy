@@ -201,6 +201,33 @@ bot keyingi buyruqlarni kutishda davom etadi. Botni to‘liq yopish — `Ctrl+C`
 Terminal ochiq turishi tashqi SIGKILL’dan himoya qilmaydi. Shell’dagi `Killed`
 odatiy `/stop` natijasi emas; aniq sabab uchun server loglari kerak.
 
+### Servis ishga tushmasa (`maximum restart attempts reached`)
+
+Panelda servis to‘xtagan, bot Telegram’da javob bermaydi. Tartib bilan tekshiring:
+
+1. **Servis logini o‘qing.** Loglar yil papkasida, servis raqami bilan saqlanadi:
+   ```bash
+   ls ~/admin/logs/services/$(date +%Y)/ | tail -n 3
+   tail -n 40 ~/admin/logs/services/$(date +%Y)/SERVIS_ID-$(date +%Y-%m-%d).log
+   ```
+2. **Logda `MongoDB operation failed (CalledProcessError)` bo‘lsa**, MongoDB logidagi xatoni ko‘ring:
+   ```bash
+   cd ~/zoomy
+   grep -aiE '"s":"(E|F)"' .runtime/mongodb/mongod.log | tail -n 5
+   ```
+   `DBPathInUse ... Another mongod instance is already running` — bazani boshqa `mongod` band qilgan. Odatda bu SSH’da `scripts/run.sh` ishga tushirilganda qolgan nusxa. SSH server va Services alohida mashinalar, lekin papka umumiy, shuning uchun servis ma’lumot papkasini qulflay olmaydi. Yechim:
+   ```bash
+   cd ~/zoomy
+   venv/bin/python scripts/local-mongo.py stop
+   pgrep -af mongod || echo "mongod yo'q"   # qolgan bo‘lsa: pkill -u "$USER" mongod
+   ```
+3. **Servisni qo‘lda qayta yoqing.** `maximum restart attempts reached` dan keyin alwaysdata servisni o‘zi qayta ishga tushirmaydi: **Advanced → Services → Restart**.
+4. **Tekshiring.** 30 soniyadan keyin logda `Local MongoDB ready.`, `Zoomy bot started` va `Application started` bo‘lishi kerak, keyin Telegram’da `/start` yuboring.
+
+Oldini olish: servis yoqilgan paytda SSH’da `scripts/run.sh` ni ishga tushirmang — u yana ikkinchi `mongod` ochadi. Botni qayta ishga tushirish faqat panel orqali. SSH’da sinab ko‘rish zarur bo‘lsa, avval servisni to‘xtating, sinovdan keyin `Ctrl+C` va yuqoridagi `local-mongo.py stop`, so‘ng servisni yoqing.
+
+Logdagi `W: [pulseaudio] main.c: Couldn't canonicalize binary path, cannot self execute.` zararsiz: PulseAudio `.runtime` wrapper’i orqali ishlaydi, ishga tushmaganda bot `Zoomy bot started` gacha yetmasdi. SSH’dagi `pactl info` servis mashinasini ko‘rmaydi; ovozni qisqa sinov yozuvi bilan tekshiring.
+
 Yengil standart sozlamalar: bitta yozuv, `RECORD_FPS=15`, `FFMPEG_THREADS=2`,
 `WHISPER_THREADS=2`, `WHISPER_MODEL=small`, `AUTO_TRANSCRIBE=false`.
 `large-v3` uchun `WHISPER_ALLOW_LARGE=true` talab qilinadi. Transkripsiya
